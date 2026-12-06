@@ -1,0 +1,68 @@
+name: Repair Fuel Tracker dependency and build consistency
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/security-dependency-hardening.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: security-dependency-hardening
+  cancel-in-progress: false
+jobs:
+  audit-and-build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - name: Audit, repair missing server dependencies, and validate
+        shell: bash
+        run: |
+          npm audit --json > /tmp/audit-before.json || true
+          npm install --package-lock-only --ignore-scripts --no-fund --save-exact react-router-dom@7.18.7
+          npm install --package-lock-only --ignore-scripts --no-fund 'cookie-parser@^1.4.7' 'cors@^2.8.5' 'dotenv@^17.2.3' 'express@^5.1.0' 'express-session@^1.18.2' 'googleapis@^164.1.0'
+          npm install --package-lock-only --ignore-scripts --no-fund --save-dev @types/cookie-parser @types/cors @types/express @types/express-session
+          node -e 'const fs=require("fs"); const p="tsconfig.app.json"; const s=fs.readFileSync(p,"utf8"); if(!s.includes("\"types\": [\"vite/client\"]")) throw Error("Unexpected tsconfig"); fs.writeFileSync(p,s.replace("\"types\": [\"vite/client\"]","\"types\": [\"vite/client\", \"node\"]")); const f="src/server.ts"; const t=fs.readFileSync(f,"utf8"); fs.writeFileSync(f,t.replace("Request, Response, NextFunction","Request, Response"));'
+          npm audit fix --package-lock-only --ignore-scripts --no-fund || true
+          npm audit --json > /tmp/audit-after.json || true
+          node -e 'const fs=require("fs"); const a=JSON.parse(fs.readFileSync("/tmp/audit-before.json")); const b=JSON.parse(fs.readFileSync("/tmp/audit-after.json")); const x=a.metadata?.vulnerabilities,y=b.metadata?.vulnerabilities; if(!x||!y)throw Error("Audit unavailable"); console.log({before:x,after:y}); if(y.critical>x.critical||y.high>x.high||y.total>x.total)throw Error("Audit regressed"); if(y.total>=x.total)throw Error("No audit improvement");'
+          npm ci --ignore-scripts --no-fund
+          npm run build
+          git diff --check
+          git diff -- package.json package-lock.json tsconfig.app.json src/server.ts > /tmp/dependency-fix.patch
+          test -s /tmp/dependency-fix.patch
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dependency-fix
+          path: /tmp/dependency-fix.patch
+  apply-verified-fix:
+    needs: audit-and-build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: dependency-fix
+          path: /tmp/dependency-fix
+      - name: Commit verified dependency changes
+        shell: bash
+        run: |
+          git apply --check /tmp/dependency-fix/dependency-fix.patch
+          git apply /tmp/dependency-fix/dependency-fix.patch
+          git add -- package.json package-lock.json tsconfig.app.json src/server.ts
+          git diff --cached --check
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "fix(security): repair Fuel Tracker dependency and build consistency"
+          git push origin HEAD:main
